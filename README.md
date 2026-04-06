@@ -1,6 +1,6 @@
 # MMDbConnect — Modular Monolith with EF Core & PostgreSQL
 
-A sample solution demonstrating how to implement a **Modular Monolith** architecture using **ASP.NET Core 8**, **Entity Framework Core 8**, and **PostgreSQL**. Two implementation approaches are provided side-by-side so you can see how a single DB context can be used throughout the application, while each module can use its own DB context.
+A sample solution demonstrating how to implement a **Modular Monolith** architecture using **ASP.NET Core 8**, **Entity Framework Core 8**, and **PostgreSQL**. Three implementation approaches are provided side-by-side so you can see how a single DB context can be used throughout the application, while each module can use its own DB context.
 
 ---
 
@@ -12,7 +12,8 @@ A sample solution demonstrating how to implement a **Modular Monolith** architec
 - [Technology Stack](#technology-stack)
 - [v1 — Direct Interface Implementation](#v1--direct-interface-implementation)
 - [v2 — Adapter Pattern with Generic Context](#v2--adapter-pattern-with-generic-context)
-- [v1 vs v2 Comparison](#v1-vs-v2-comparison)
+- [v3 — Inherited Interface with Direct Registration](#v3--inherited-interface-with-direct-registration)
+- [v1 vs v2 vs v3 Comparison](#v1-vs-v2-vs-v3-comparison)
 - [Migrations](#migrations)
 - [Seed Data](#seed-data)
 - [Getting Started](#getting-started)
@@ -48,14 +49,22 @@ MMDbConnect.sln
 │   │       ├── Identity/IdentityService
 │   │       └── Document/DocumentService
 │   │
-│   └── v2/                          # Approach 2 — Adapter pattern with IMMCoreContext
-│       ├── Core/MMCore              # IMMCoreContext interface
-│       ├── Infrastructure/MMCoreInfrastructure   # AppDbContext, migrations, extensions
-│       ├── Host/MMDbConnect.Host    # ASP.NET Core entry point, endpoints
-│       └── Modules/
-│           ├── Identity/IdentityService   # + IdentityDbContextAdapter
-│           └── Document/DocumentService   # + DocumentDbContextAdapter
-│
+   ├── v2/                          # Approach 2 — Adapter pattern with IMMCoreContext
+   │   ├── Core/MMCore              # IMMCoreContext interface
+   │   ├── Infrastructure/MMCoreInfrastructure   # AppDbContext, migrations, extensions
+   │   ├── Host/MMDbConnect.Host    # ASP.NET Core entry point, endpoints
+   │   └── Modules/
+   │       ├── Identity/IdentityService   # + IdentityDbContextAdapter
+   │       └── Document/DocumentService   # + DocumentDbContextAdapter
+   │
+   └── v3/                          # Approach 3 — Inherited interface, no adapters
+       ├── Core/MMCore              # IMMCoreContext interface (same as v2)
+       ├── Infrastructure/MMCoreInfrastructure   # AppDbContext (same as v2)
+       ├── Host/MMDbConnect.Host    # ASP.NET Core entry point, endpoints
+       └── Modules/
+           ├── Identity/IdentityService   # IIdentityDbContext : IMMCoreContext
+           └── Document/DocumentService   # IDocumentDbContext : IMMCoreContext
+
 └── tests/
     └── v1/DataTestV1
 ```
@@ -286,18 +295,143 @@ public static WebApplicationBuilder RegisterDbContextServices(this WebApplicatio
 
 ---
 
-## v1 vs v2 Comparison
+---
+
+## v3 — Inherited Interface with Direct Registration
+
+### Concept
+
+v3 keeps the clean `AppDbContext` from v2 (only `IMMCoreContext`, zero knowledge of module entities) but **eliminates the adapter classes** entirely. Instead, the module interfaces extend `IMMCoreContext` directly, inheriting `SetEntity<T>()` and `AppContext`. The per-module standalone contexts (`DocumentDbContext`, `IdentityDbContext`) implement the full interface chain through explicit interface members, and DI registration is a plain direct cast — no adapter object is constructed.
+
+### Key design change
+
+| | v2 | v3 |
+|---|---|---|
+| Module interface base | Standalone | Extends `IMMCoreContext` |
+| Adapter class | Required | **Removed** |
+| DI wiring | `new XxxAdapter(IMMCoreContext)` | `GetRequiredService<XxxDbContext>()` |
+| `AppDbContext` | `IMMCoreContext` only | `IMMCoreContext` only (identical) |
+
+### Project dependency graph
+
+```
+IdentityService         ->  MMCore (IMMCoreContext)
+DocumentService         ->  MMCore (IMMCoreContext)
+MMCoreInfrastructure    ->  IdentityService
+                        ->  DocumentService
+MMDbConnect.Host        ->  MMCoreInfrastructure
+```
+
+### Key files
+
+**`MMCore/Abstractions/IMMCoreContext.cs`** — unchanged from v2
+```csharp
+public interface IMMCoreContext
+{
+    DbContext AppContext { get; }
+    DbSet<TEntity> SetEntity<TEntity>() where TEntity : class;
+}
+```
+
+**`DocumentService/Abstractions/IDocumentDbContext.cs`**
+```csharp
+public interface IDocumentDbContext : IMMCoreContext
+{
+    DbSet<DocumentDataModel> Documents { get; }
+    Task<int> SaveChangesAsync(CancellationToken cancellationToken = default);
+}
+```
+
+By inheriting `IMMCoreContext`, the module interface gains `SetEntity<T>()` and `AppContext`. Any consumer of `IDocumentDbContext` can perform cross-entity LINQ joins via `SetEntity<T>()` — no adapter required to bridge the two interfaces.
+
+**`MMCoreInfrastructure/Infrastructure/AppDbContext.cs`** — identical to v2
+```csharp
+public class AppDbContext : DbContext, IMMCoreContext
+{
+    public DbContext AppContext => this;
+    public DbSet<TEntity> SetEntity<TEntity>() where TEntity : class => Set<TEntity>();
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        modelBuilder
+            .ApplyIdentityModuleConfigurations()
+            .ApplyDocumentModuleConfigurations();
+
+        modelBuilder.ApplyConfiguration(new CrossModuleConfiguration());
+    }
+}
+```
+
+**`IdentityService/Infrastructure/IdentityDbContext.cs`** — satisfies the full interface chain
+```csharp
+public class IdentityDbContext : DbContext, IIdentityDbContext
+{
+    public DbSet<UserDataModel> Users { get; set; }
+
+    // IMMCoreContext members — explicit, so they don't pollute the public API
+    DbContext IMMCoreContext.AppContext => this;
+    DbSet<TEntity> IMMCoreContext.SetEntity<TEntity>() => Set<TEntity>();
+}
+```
+
+No adapter class exists. `IdentityDbContext` itself satisfies `IIdentityDbContext` (and transitively `IMMCoreContext`) in full.
+
+**`IdentityService/Host/IdentityModuleExtensions.cs`** — direct cast, no adapter construction
+```csharp
+public static IServiceCollection AddIdentityModuleServices(this IServiceCollection services)
+{
+    services.AddScoped<IIdentityDbContext>(sp => sp.GetRequiredService<IdentityDbContext>());
+
+    return services;
+}
+```
+
+**`MMCoreInfrastructure/Extensions/AppDbContextExtensions.cs`**
+```csharp
+public static WebApplicationBuilder RegisterDbContextServices(this WebApplicationBuilder builder)
+{
+    builder.Services.AddIdentityModuleServices();
+    builder.Services.AddDocumentModuleServices();
+    builder.Services.AddScoped<IMMCoreContext>(sp => sp.GetRequiredService<AppDbContext>());
+
+    return builder;
+}
+```
+
+### Cross-module LINQ joins
+
+Cross-module queries at the host layer work exactly as in v2 — inject `IMMCoreContext` and call `SetEntity<T>()`:
+
+```csharp
+app.MapGet("/documents/with-user", async (IMMCoreContext db) =>
+{
+    var result = await db.SetEntity<DocumentDataModel>()
+        .Join(db.SetEntity<UserDataModel>(),
+            doc => doc.UserId,
+            user => user.Id,
+            (doc, user) => new { doc.Title, user.UserName })
+        .ToListAsync();
+
+    return Results.Ok(result);
+});
+```
+
+Because `IDocumentDbContext` and `IIdentityDbContext` also inherit `SetEntity<T>()` from `IMMCoreContext`, a consumer holding either module interface can also call `SetEntity<T>()` directly — architectural discipline still gates cross-module joins to the host layer.
+
+---
+
+## v1 vs v2 vs v3 Comparison
 
 ### Architecture diagram
 
 ```
------------------------------------------------------------------------
-  V1                    |      V2
------------------------------------------------------------------------
-                        |
-  AppDbContext          |      AppDbContext
-  : IIdentityDbContext  |      : IMMCoreContext
-  : IDocumentDbContext  |          │
+-------------------------------------------------------------------------------------------
+  V1                    |      V2                       |    V3
+-------------------------------------------------------------------------------------------
+                        |                               |
+  AppDbContext          |      AppDbContext              |    AppDbContext
+  : IIdentityDbContext  |      : IMMCoreContext          |    : IMMCoreContext
+  : IDocumentDbContext  |          │                    |        │
      │                  |          │  SetEntity<T>()
      │  DbSet<Users>    |          🢗
      │  DbSet<Documents>|   IdentityDbContextAdapter
@@ -310,19 +444,22 @@ public static WebApplicationBuilder RegisterDbContextServices(this WebApplicatio
 
 ### Feature comparison table
 
-| | v1 | v2 |
-|---|---|---|
-| **Core abstraction** | None | `IMMCoreContext` with `SetEntity<T>()` |
-| **`AppDbContext` knows module entities** | Yes — `DbSet<Users>`, `DbSet<Documents>` | No — zero knowledge of entity types |
-| **Add new module** | Modify `AppDbContext` (add `DbSet<T>`, add interface) | No change to `AppDbContext` — add adapter + extension |
-| **Module isolation enforced by compiler** | Partial — modules inject their own interface | Full — adapters are `internal`, modules only see their interface |
-| **Cross-module queries** | `AppDbContext` exposed directly at host endpoints | `IMMCoreContext.SetEntity<T>()` at host endpoints |
-| **Standalone module deployment** | `IdentityDbContext : IIdentityDbContext` directly | `IdentityDbContext : IMMCoreContext` directly |
-| **DI registration** | Host registers: `IIdentityDbContext → AppDbContext` | Module registers its own: `IIdentityDbContext → Adapter(IMMCoreContext)` |
-| **Files per module** | Interface + DbContext + Seeder + Extensions | Interface + DbContext + **Adapter** + Seeder + Extensions |
-| **Testability** | Mock `IIdentityDbContext` — no other module bleeds in | Same |
-| **Migration strategy** | Per-module `DbContext`, per-schema history table | Same |
-| **Open/Closed principle** | Violated — `AppDbContext` must be modified per module | Respected — `AppDbContext` is closed for modification |
+| | v1 | v2 | v3 |
+|---|---|---|---|
+| **Core abstraction** | None | `IMMCoreContext` with `SetEntity<T>()` | Same as v2 |
+| **`AppDbContext` knows module entities** | Yes — `DbSet<Users>`, `DbSet<Documents>` | No — zero knowledge of entity types | No — identical to v2 |
+| **Module interface base** | Standalone | Standalone | Extends `IMMCoreContext` |
+| **`SetEntity<T>()` via module interface** | No | No | Yes — inherited from `IMMCoreContext` |
+| **Add new module** | Modify `AppDbContext` (add `DbSet<T>`, add interface) | No change to `AppDbContext` — add adapter + extension | No change to `AppDbContext` — add extension only |
+| **Adapter class** | None | `internal XxxDbContextAdapter` per module | **None** — removed |
+| **Module isolation enforced by compiler** | Partial — modules inject their own interface | Full — adapters are `internal`, modules only see their interface | Partial — module interface exposes `SetEntity<T>()` via inheritance |
+| **Cross-module queries** | `AppDbContext` exposed directly at host endpoints | `IMMCoreContext.SetEntity<T>()` at host endpoints | `IMMCoreContext.SetEntity<T>()` at host endpoints |
+| **Standalone module deployment** | `IdentityDbContext : IIdentityDbContext` | `IdentityDbContext` — standalone, `IMMCoreContext` stubs explicit | `IdentityDbContext : IIdentityDbContext` — stubs `IMMCoreContext` explicitly |
+| **DI registration** | Host: `IIdentityDbContext → AppDbContext` | Module: `IIdentityDbContext → new Adapter(IMMCoreContext)` | Module: `IIdentityDbContext → IdentityDbContext` (direct) |
+| **Files per module** | Interface + DbContext + Seeder + Extensions | Interface + DbContext + **Adapter** + Seeder + Extensions | Interface + DbContext + Seeder + Extensions |
+| **Testability** | Mock `IIdentityDbContext` | Same | Same |
+| **Migration strategy** | Per-module `DbContext`, per-schema history table | Same | Same |
+| **Open/Closed principle** | Violated — `AppDbContext` must be modified per module | Respected — `AppDbContext` is closed for modification | Respected — same as v2 |
 
 
 ## Migrations
@@ -339,6 +476,7 @@ Migrations are generated per-module using each module's own isolated `DbContext`
 
 ### Generate migrations (once per module)
 
+**v1/v2:**
 ```bash
 # Identity module
 dotnet ef migrations add InitialCreate \
@@ -351,6 +489,23 @@ dotnet ef migrations add InitialCreate \
 dotnet ef migrations add InitialCreate \
   --project src/v2/Modules/Document/DocumentService \
   --startup-project src/v2/Host/MMDbConnect.Host \
+  --context DocumentDbContext \
+  --output-dir Infrastructure/Migrations
+```
+
+**v3:**
+```bash
+# Identity module
+dotnet ef migrations add InitialCreate \
+  --project src/v3/Modules/Identity/IdentityService \
+  --startup-project src/v3/Host/MMDbConnect.Host \
+  --context IdentityDbContext \
+  --output-dir Infrastructure/Migrations
+
+# Document module
+dotnet ef migrations add InitialCreate \
+  --project src/v3/Modules/Document/DocumentService \
+  --startup-project src/v3/Host/MMDbConnect.Host \
   --context DocumentDbContext \
   --output-dir Infrastructure/Migrations
 ```
@@ -399,12 +554,16 @@ The `DocumentDataSeeder` receives user IDs as a parameter — it has no referenc
 
 ### 1. Configure connection string
 
-Edit `src/v2/Host/MMDbConnect.Host/appsettings.Development.json`:
+Edit the `appsettings.Development.json` for the version you want to run:
+
+- `src/v1/Host/MMDbConnect.Host/appsettings.Development.json`
+- `src/v2/Host/MMDbConnect.Host/appsettings.Development.json`
+- `src/v3/Host/MMDbConnect.Host/appsettings.Development.json`
 
 ```json
 {
   "ConnectionStrings": {
-    "Default": "Host=localhost;Port=5432;Database=MMDbContextV2;Username=postgres;Password=yourpassword"
+    "Default": "Host=localhost;Port=5432;Database=MMDbContextV3;Username=postgres;Password=yourpassword"
   }
 }
 ```
@@ -412,8 +571,14 @@ Edit `src/v2/Host/MMDbConnect.Host/appsettings.Development.json`:
 ### 2. Run
 
 ```bash
-cd src/v2/Host/MMDbConnect.Host
-dotnet run
+# v1
+cd src/v1/Host/MMDbConnect.Host && dotnet run
+
+# v2
+cd src/v2/Host/MMDbConnect.Host && dotnet run
+
+# v3
+cd src/v3/Host/MMDbConnect.Host && dotnet run
 ```
 
 On first start, migrations are applied and seed data is inserted automatically.
@@ -433,4 +598,10 @@ Available endpoints:
 
 ---
 
-Both versions produce identical runtime behavior. The difference is entirely in how strongly the architecture enforces module separation at compile time.
+All three versions produce identical runtime behavior and the same SQL queries. The difference is entirely architectural — in how strongly module separation is enforced at compile time and how much boilerplate is required per module.
+
+| | Compile-time isolation | Boilerplate per module | LINQ join capability via module interface |
+|---|---|---|---|
+| **v1** | Partial | Low | No |
+| **v2** | Full (internal adapters) | Medium (adapter class) | No |
+| **v3** | Partial | Low | Yes (via `IMMCoreContext` inheritance) |

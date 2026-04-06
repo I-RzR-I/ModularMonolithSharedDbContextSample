@@ -1,0 +1,24 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<AssemblyName>MMDbConnect.MMCoreInfrastructure</AssemblyName>
+		<RootNamespace>MMDbConnect.MMCoreInfrastructure</RootNamespace>
+		<Authors>RzR</Authors>
+		<ImplicitUsings>disable</ImplicitUsings>
+		<Nullable>disable</Nullable>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<PackageReference Include="Microsoft.EntityFrameworkCore.Design">
+			<IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+			<PrivateAssets>all</PrivateAssets>
+		</PackageReference>
+		<PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
+	</ItemGroup>
+
+	<ItemGroup>
+	  <ProjectReference Include="..\..\Modules\Document\DocumentService\DocumentService.csproj" />
+	  <ProjectReference Include="..\..\Modules\Identity\IdentityService\IdentityService.csproj" />
+	</ItemGroup>
+
+</Project>
