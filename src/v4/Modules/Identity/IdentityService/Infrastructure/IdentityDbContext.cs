@@ -1,0 +1,43 @@
+// ***********************************************************************
+//  Assembly         : MMDbConnect.IdentityService
+//  Author           : RzR
+//  Created On       : 2026-04-06 20:04
+// 
+//  Last Modified By : RzR
+//  Last Modified On : 2026-04-06 21:58
+// ***********************************************************************
+//  <copyright file="IdentityDbContext.cs" company="RzR SOFT & TECH">
+//   Copyright © RzR. All rights reserved.
+//  </copyright>
+// 
+//  <summary>
+//  </summary>
+// ***********************************************************************
+
+#region U S A G E S
+
+using IdentityService.Abstractions;
+using IdentityService.Infrastructure.Configurations;
+using IdentityService.Infrastructure.Models;
+using Microsoft.EntityFrameworkCore;
+
+#endregion
+
+namespace IdentityService.Infrastructure
+{
+    public class IdentityDbContext : DbContext, IIdentityDbContext
+    {
+        public IdentityDbContext(DbContextOptions<IdentityDbContext> options)
+            : base(options)
+        {
+        }
+
+        public DbSet<UserDataModel> Users { get; set; }
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.HasDefaultSchema("identity");
+            modelBuilder.ApplyConfiguration(new UserEntityConfiguration());
+        }
+    }
+}
