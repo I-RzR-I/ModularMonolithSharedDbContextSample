@@ -14,7 +14,8 @@ A sample solution demonstrating how to implement a **Modular Monolith** architec
 - [v2 — Adapter Pattern with Generic Context](#v2--adapter-pattern-with-generic-context)
 - [v3 — Inherited Interface with Direct Registration](#v3--inherited-interface-with-direct-registration)
 - [v3\_1 — Standalone Interface with Direct Registration](#v3_1--standalone-interface-with-direct-registration)
-- [v1 vs v2 vs v3 vs v3\_1 Comparison](#v1-vs-v2-vs-v3-vs-v3_1-comparison)
+- [v4 — Repository + Unit of Work with Data Models](#v4--repository--unit-of-work-with-data-models)
+- [v1 vs v2 vs v3 vs v3\_1 vs v4 Comparison](#v1-vs-v2-vs-v3-vs-v3_1-vs-v4-comparison)
 - [Migrations](#migrations)
 - [Seed Data](#seed-data)
 - [Getting Started](#getting-started)
@@ -66,13 +67,21 @@ MMDbConnect.sln
    │       ├── Identity/IdentityService   # IIdentityDbContext : IMMCoreContext
    │       └── Document/DocumentService   # IDocumentDbContext : IMMCoreContext
    │
-   └── v3_1/                        # Approach 3.1 — Standalone interface, no adapters, direct cast
-       ├── Core/MMCore              # IMMCoreContext interface (same as v2/v3)
-       ├── Infrastructure/MMCoreInfrastructure   # AppDbContext (same as v2/v3)
+   ├── v3_1/                        # Approach 3.1 — Standalone interface, no adapters, direct cast
+   │   ├── Core/MMCore              # IMMCoreContext interface (same as v2/v3)
+   │   ├── Infrastructure/MMCoreInfrastructure   # AppDbContext (same as v2/v3)
+   │   ├── Host/MMDbConnect.Host    # ASP.NET Core entry point, endpoints
+   │   └── Modules/
+   │       ├── Identity/IdentityService   # IIdentityDbContext (standalone, no IMMCoreContext)
+   │       └── Document/DocumentService   # IDocumentDbContext (standalone, no IMMCoreContext)
+   │
+   └── v4/                          # Approach 4 — Repository + Unit of Work with Data Models
+       ├── Core/MMCore              # IRepository<T>, IUnitOfWork, MMCoreInfo
+       ├── Infrastructure/MMCoreInfrastructure   # AppDbContext, Repository<T>, UnitOfWork, per-module DbContexts
        ├── Host/MMDbConnect.Host    # ASP.NET Core entry point, endpoints
        └── Modules/
-           ├── Identity/IdentityService   # IIdentityDbContext (standalone, no IMMCoreContext)
-           └── Document/DocumentService   # IDocumentDbContext (standalone, no IMMCoreContext)
+           ├── Identity/IdentityService   # IIdentityDbContext, IdentityDbContext, UserDataModel
+           └── Document/DocumentService   # IDocumentDbContext, DocumentDbContext, DocumentDataModel
 
 └── tests/
     └── v1/DataTestV1
@@ -304,8 +313,6 @@ public static WebApplicationBuilder RegisterDbContextServices(this WebApplicatio
 
 ---
 
----
-
 ## v3 — Inherited Interface with Direct Registration
 
 ### Concept
@@ -533,7 +540,147 @@ Unlike v3, a consumer holding only `IDocumentDbContext` **cannot** call `SetEnti
 
 ---
 
-## v1 vs v2 vs v3 vs v3\_1 Comparison
+## v4 — Repository + Unit of Work with Data Models
+
+### Concept
+
+v4 introduces the **Repository + Unit of Work** pattern on top of v3\_1's per-module DbContext infrastructure. It also separates EF Core **Data Models** (`UserDataModel`, `DocumentDataModel`) from any domain concept — entities are pure infrastructure objects with no domain logic.
+
+The generic `IRepository<T>` and `IUnitOfWork` interfaces live in the Core layer. A single `AppDbContext` handles all runtime queries and cross-module joins via `IRepository<T>`. Each module also retains its own standalone `DbContext` (`IdentityDbContext`, `DocumentDbContext`) for isolated migrations — identical to v3\_1.
+
+Modules stay fully decoupled: `DocumentService` does not reference `IdentityService`. The cross-module FK and join queries are managed at the host layer only.
+
+### Key design changes vs v3\_1
+
+| | v3\_1 | v4 |
+|---|---|---|
+| Data access abstraction | `IXxxDbContext` direct | `IRepository<T>` + `IUnitOfWork` |
+| Entity definition | Domain entities in module `Domain/` | **Data Models** in module `Infrastructure/Models/` |
+| Cross-module queries | Inject `IMMCoreContext.SetEntity<T>()` | Inject `IRepository<DocumentDataModel>` + `IRepository<UserDataModel>` |
+| `AppDbContext` awareness | Calls module configuration extensions | Same |
+| Per-module standalone `DbContext` | Yes | Yes (identical) |
+
+### Project dependency graph
+
+```
+MMCore                ->  (nothing)
+IdentityService       ->  MMCore
+DocumentService       ->  MMCore
+MMCoreInfrastructure  ->  MMCore
+                      ->  IdentityService
+                      ->  DocumentService
+MMDbConnect.Host      ->  MMCoreInfrastructure
+                      ->  IdentityService
+                      ->  DocumentService
+```
+
+### Key files
+
+**`MMCore/Abstractions/IRepository.cs`**
+```csharp
+public interface IRepository<T> where T : class
+{
+    Task<T> GetByIdAsync(Guid id);
+    Task<IEnumerable<T>> GetAllAsync();
+    Task<IEnumerable<T>> FindAsync(Expression<Func<T, bool>> predicate);
+    Task<T> FirstOrDefaultAsync(Expression<Func<T, bool>> predicate);
+    IQueryable<T> Query();
+    void Add(T entity);
+    void Update(T entity);
+    void Remove(T entity);
+    Task<int> SaveChangesAsync();
+}
+```
+
+**`IdentityService/Infrastructure/Models/UserDataModel.cs`** — plain infrastructure model, no domain logic
+```csharp
+public class UserDataModel
+{
+    public Guid Id { get; set; }
+    public string UserName { get; set; }
+    public string Email { get; set; }
+}
+```
+
+**`IdentityService/Infrastructure/IdentityDbContext.cs`** — per-module standalone context
+```csharp
+public class IdentityDbContext : DbContext, IIdentityDbContext
+{
+    public DbSet<UserDataModel> Users { get; set; }
+
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        modelBuilder.HasDefaultSchema("identity");
+        modelBuilder.ApplyConfiguration(new UserEntityConfiguration());
+    }
+}
+```
+
+**`MMCoreInfrastructure/Infrastructure/AppDbContext.cs`** — shared runtime context, delegates to module extension methods
+```csharp
+public class AppDbContext : DbContext
+{
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        modelBuilder.ApplyIdentityModuleConfigurations();
+        modelBuilder.ApplyDocumentModuleConfigurations();
+        modelBuilder.ApplyConfiguration(new CrossModuleConfiguration());
+    }
+}
+```
+
+**`MMCoreInfrastructure/Extensions/RepositoryServiceExtensions.cs`** — one call wires everything
+```csharp
+public static IServiceCollection AddRepositoryPattern(this IServiceCollection services, string connectionString)
+{
+    services.AddDbContext<IdentityDbContext>(o => o.UseNpgsql(connectionString,
+        n => n.MigrationsHistoryTable("__EFMigrationsHistory", "identity")));
+    services.AddDbContext<DocumentDbContext>(o => o.UseNpgsql(connectionString,
+        n => n.MigrationsHistoryTable("__EFMigrationsHistory", "doc")));
+    services.AddDbContext<AppDbContext>(o => o.UseNpgsql(connectionString,
+        n => n.MigrationsHistoryTable("__EFMigrationsHistory", "app")));
+
+    services.AddScoped(typeof(IRepository<>), typeof(Repository<>));
+    services.AddScoped<IUnitOfWork, UnitOfWork>();
+    services.AddScoped<DbContext>(sp => sp.GetRequiredService<AppDbContext>());
+    return services;
+}
+```
+
+**`Program.cs`** — host is thin, endpoints in separate files
+```csharp
+builder.Services.AddRepositoryPattern(
+    builder.Configuration.GetConnectionString("Default") ?? MMCoreInfo.DefaultDbConnection);
+
+builder.Services.AddIdentityModule();
+builder.Services.AddDocumentModule();
+
+await app.MigrateDatabaseAsync();
+await app.SeedDatabaseAsync();
+
+app.AddIdentityEndpoints();
+app.AddDocumentEndpoints();
+app.AddCrossModuleEndpoints();
+```
+
+**Cross-module join at host layer (no `IMMCoreContext` needed)**
+```csharp
+app.MapGet("/api/documents", async (
+    IRepository<DocumentDataModel> docs,
+    IRepository<UserDataModel> users) =>
+{
+    var result = await (
+        from doc in docs.Query()
+        join user in users.Query() on doc.UserId equals user.Id
+        select new DocumentWithUserDto { ... }
+    ).ToListAsync();
+    return Results.Ok(result);
+});
+```
+
+---
+
+## v1 vs v2 vs v3 vs v3\_1 vs v4 Comparison
 
 ### Architecture diagram
 
@@ -559,21 +706,21 @@ Unlike v3, a consumer holding only `IDocumentDbContext` **cannot** call `SetEnti
 
 | | v1 | v2 | v3 | v3\_1 |
 |---|---|---|---|---|
-| **Core abstraction** | None | `IMMCoreContext` with `SetEntity<T>()` | Same as v2 | Same as v2 |
-| **`AppDbContext` knows module entities** | Yes — `DbSet<Users>`, `DbSet<Documents>` | No — zero knowledge of entity types | No — identical to v2 | No — identical to v2 |
-| **Module interface base** | Standalone | Standalone | Extends `IMMCoreContext` | **Standalone** |
-| **`SetEntity<T>()` via module interface** | No | No | Yes — inherited from `IMMCoreContext` | **No** |
-| **Add new module** | Modify `AppDbContext` (add `DbSet<T>`, add interface) | No change to `AppDbContext` — add adapter + extension | No change to `AppDbContext` — add extension only | No change to `AppDbContext` — add extension only |
-| **Adapter class** | None | `internal XxxDbContextAdapter` per module | **None** — removed | None |
-| **Module isolation enforced by compiler** | Partial — modules inject their own interface | Full — adapters are `internal`, modules only see their interface | Partial — module interface exposes `SetEntity<T>()` via inheritance | **Full** — module interface is closed |
-| **Cross-module queries** | `AppDbContext` exposed directly at host endpoints | `IMMCoreContext.SetEntity<T>()` at host endpoints | `IMMCoreContext.SetEntity<T>()` at host endpoints | `IMMCoreContext.SetEntity<T>()` at host endpoints |
-| **Standalone module deployment** | `IdentityDbContext : IIdentityDbContext` | `IdentityDbContext` — standalone, `IMMCoreContext` stubs explicit | `IdentityDbContext : IIdentityDbContext` — stubs `IMMCoreContext` explicitly | **`IdentityDbContext : IIdentityDbContext`** — no stubs needed |
-| **DI registration** | Host: `IIdentityDbContext → AppDbContext` | Module: `IIdentityDbContext → new Adapter(IMMCoreContext)` | Module: `IIdentityDbContext → IdentityDbContext` (direct) | Module: `IIdentityDbContext → IdentityDbContext` (direct) |
-| **Files per module** | Interface + DbContext + Seeder + Extensions | Interface + DbContext + **Adapter** + Seeder + Extensions | Interface + DbContext + Seeder + Extensions | Interface + DbContext + Seeder + Extensions |
-| **Testability** | Mock `IIdentityDbContext` | Same | Same | Same |
-| **Migration strategy** | Per-module `DbContext`, per-schema history table | Same | Same | Same |
-| **Open/Closed principle** | Violated — `AppDbContext` must be modified per module | Respected — `AppDbContext` is closed for modification | Respected — same as v2 | Respected — same as v2/v3 |
-| **`IMMCoreContext` stubs in module `DbContext`** | N/A | Explicit stubs required | Explicit stubs required | **Not required** |
+| **Core abstraction** | None | `IMMCoreContext` with `SetEntity<T>()` | Same as v2 | Same as v2 | `IRepository<T>` + `IUnitOfWork` |
+| **`AppDbContext` knows module entities** | Yes — `DbSet<Users>`, `DbSet<Documents>` | No — zero knowledge of entity types | No — identical to v2 | No — identical to v2 | No — delegates to module configuration extensions |
+| **Module interface base** | Standalone | Standalone | Extends `IMMCoreContext` | **Standalone** | Standalone |
+| **`SetEntity<T>()` via module interface** | No | No | Yes — inherited from `IMMCoreContext` | **No** | No — use `IRepository<T>.Query()` |
+| **Add new module** | Modify `AppDbContext` (add `DbSet<T>`, add interface) | No change to `AppDbContext` — add adapter + extension | No change to `AppDbContext` — add extension only | No change to `AppDbContext` — add extension only | No change to `AppDbContext` — add extension only |
+| **Adapter class** | None | `internal XxxDbContextAdapter` per module | **None** — removed | None | None |
+| **Module isolation enforced by compiler** | Partial — modules inject their own interface | Full — adapters are `internal`, modules only see their interface | Partial — module interface exposes `SetEntity<T>()` via inheritance | **Full** — module interface is closed | **Full** — no inter-module ProjectReferences |
+| **Cross-module queries** | `AppDbContext` exposed directly at host endpoints | `IMMCoreContext.SetEntity<T>()` at host endpoints | `IMMCoreContext.SetEntity<T>()` at host endpoints | `IMMCoreContext.SetEntity<T>()` at host endpoints | `IRepository<T>.Query()` LINQ join at host endpoints |
+| **Standalone module deployment** | `IdentityDbContext : IIdentityDbContext` | `IdentityDbContext` — standalone, `IMMCoreContext` stubs explicit | `IdentityDbContext : IIdentityDbContext` — stubs `IMMCoreContext` explicitly | **`IdentityDbContext : IIdentityDbContext`** — no stubs needed | `IdentityDbContext : IIdentityDbContext` — no stubs needed |
+| **DI registration** | Host: `IIdentityDbContext → AppDbContext` | Module: `IIdentityDbContext → new Adapter(IMMCoreContext)` | Module: `IIdentityDbContext → IdentityDbContext` (direct) | Module: `IIdentityDbContext → IdentityDbContext` (direct) | Module: `IIdentityDbContext → IdentityDbContext` (direct) + `IRepository<T> → Repository<T>` |
+| **Entity definition** | Domain entities | Domain entities | Domain entities | Domain entities | **Infrastructure Data Models** (`XxxDataModel`) |
+| **Files per module** | Interface + DbContext + Seeder + Extensions | Interface + DbContext + **Adapter** + Seeder + Extensions | Interface + DbContext + Seeder + Extensions | Interface + DbContext + Seeder + Extensions | Interface + DbContext + DataModel + Configuration + Seeder + Extensions |
+| **Testability** | Mock `IIdentityDbContext` | Same | Same | Same | Mock `IRepository<T>` |
+| **Migration strategy** | Per-module `DbContext`, per-schema history table | Same | Same | Same | Same |
+| **Open/Closed principle** | Violated — `AppDbContext` must be modified per module | Respected — `AppDbContext` is closed for modification | Respected — same as v2 | Respected — same as v2/v3 | Respected — same as v3\_1 |
 
 
 ## Migrations
@@ -641,6 +788,23 @@ dotnet ef migrations add InitialCreate \
   --output-dir Infrastructure/Migrations
 ```
 
+**v4:**
+```bash
+# Identity module
+dotnet ef migrations add InitialCreate \
+  --project src/v4/Modules/Identity/IdentityService \
+  --startup-project src/v4/Host/MMDbConnect.Host \
+  --context IdentityDbContext \
+  --output-dir Infrastructure/Migrations
+
+# Document module
+dotnet ef migrations add InitialCreate \
+  --project src/v4/Modules/Document/DocumentService \
+  --startup-project src/v4/Host/MMDbConnect.Host \
+  --context DocumentDbContext \
+  --output-dir Infrastructure/Migrations
+```
+
 ### Applied at startup
 
 Migrations are applied automatically when the host starts:
@@ -691,11 +855,12 @@ Edit the `appsettings.Development.json` for the version you want to run:
 - `src/v2/Host/MMDbConnect.Host/appsettings.Development.json`
 - `src/v3/Host/MMDbConnect.Host/appsettings.Development.json`
 - `src/v3_1/Host/MMDbConnect.Host/appsettings.Development.json`
+- `src/v4/Host/MMDbConnect.Host/appsettings.Development.json`
 
 ```json
 {
   "ConnectionStrings": {
-    "Default": "Host=localhost;Port=5432;Database=MMDbContextV3;Username=postgres;Password=yourpassword"
+    "Default": "Host=localhost;Port=5432;Database=MMDbContextV4;Username=postgres;Password=yourpassword"
   }
 }
 ```
@@ -714,6 +879,9 @@ cd src/v3/Host/MMDbConnect.Host && dotnet run
 
 # v3_1
 cd src/v3_1/Host/MMDbConnect.Host && dotnet run
+
+# v4
+cd src/v4/Host/MMDbConnect.Host && dotnet run
 ```
 
 On first start, migrations are applied and seed data is inserted automatically.
@@ -724,20 +892,41 @@ Swagger UI is available at: `https://localhost:{port}/swagger`
 
 Available endpoints:
 
+**v1 – v3\_1:**
+
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/users` | List all users |
 | GET | `/documents` | List all documents |
-| GET | `/documents/paged` | Paged documents with owner info (cross-module join) |
-| GET | `/documents/by-user/{userId}` | Documents for a specific user |
+| GET | `/documents/with-user` | Documents with owner info (cross-module join) |
+| POST | `/documents/paged-with-user` | Paged documents with owner info |
+
+**v4:**
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/users` | List all users (via `IIdentityDbContext`) |
+| GET | `/api/users/{id}` | Get user by ID |
+| GET | `/api/users/search?term=` | Search users |
+| POST | `/api/users` | Create user |
+| PUT | `/api/users/{id}` | Update user |
+| DELETE | `/api/users/{id}` | Delete user |
+| GET | `/api/documents` | Documents with owner info (cross-module join via `IRepository<T>`) |
+| GET | `/api/documents/search?userName=` | Search documents by owner name |
+| GET | `/api/documents/all` | All documents (via `IDocumentDbContext`) |
+| GET | `/api/documents/user/{userId}` | Documents for a specific user |
+| POST | `/api/documents` | Create document |
+| PUT | `/api/documents/{id}` | Update document |
+| DELETE | `/api/documents/{id}` | Delete document |
 
 ---
 
 All three versions produce identical runtime behavior and the same SQL queries. The difference is entirely architectural — in how strongly module separation is enforced at compile time and how much boilerplate is required per module.
 
-| | Compile-time isolation | Boilerplate per module | LINQ join capability via module interface |
-|---|---|---|---|
-| **v1** | Partial | Low | No |
-| **v2** | Full (internal adapters) | Medium (adapter class) | No |
-| **v3** | Partial | Low | Yes (via `IMMCoreContext` inheritance) |
-| **v3\_1** | **Full** (closed interface) | Low | No |
+| | Compile-time isolation | Boilerplate per module | LINQ join capability via module interface | Data access pattern |
+|---|---|---|---|---|
+| **v1** | Partial | Low | No | Direct `DbContext` |
+| **v2** | Full (internal adapters) | Medium (adapter class) | No | Direct `DbContext` via adapter |
+| **v3** | Partial | Low | Yes (via `IMMCoreContext` inheritance) | Direct `DbContext` |
+| **v3\_1** | **Full** (closed interface) | Low | No | Direct `DbContext` |
+| **v4** | **Full** (no inter-module references) | Medium (DataModel + Repository) | No — use `IRepository<T>.Query()` at host | **Repository + Unit of Work** |
